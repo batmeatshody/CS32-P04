@@ -14,6 +14,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
+#include <immintrin.h>
 
 #include "filter.h"
 #include "signal.h"
@@ -33,23 +34,94 @@ typedef struct {
   double* band_power;
   int first_band;
   int last_band;
-  int num_processors;
   int thread_number;
+  int num_processors;
 } scan_worker;
+
+static int convolve_and_compute_power_vectorized(int length,
+                                                  double input_signal[],
+                                                  int order,
+                                                  double coeffs[],
+                                                  double* power) {
+  double pow_sum = 0;
+  int i = 0;
+
+  for (; i < length && i < order; i++) {
+    double cur_sum = 0;
+    for (int j = order; j >= 0; j--) {
+      if (i - j >= 0) {
+        cur_sum += input_signal[i - j] * coeffs[j];
+      }
+    }
+    pow_sum += cur_sum * cur_sum;
+  }
+
+  __m256d power_sums0 = _mm256_setzero_pd();
+  __m256d power_sums1 = _mm256_setzero_pd();
+  __m256d power_sums2 = _mm256_setzero_pd();
+  __m256d power_sums3 = _mm256_setzero_pd();
+  for (; i + 15 < length; i += 16) {
+    __m256d sums0 = _mm256_setzero_pd();
+    __m256d sums1 = _mm256_setzero_pd();
+    __m256d sums2 = _mm256_setzero_pd();
+    __m256d sums3 = _mm256_setzero_pd();
+    for (int j = order; j >= 0; j--) {
+      __m256d coefficient = _mm256_set1_pd(coeffs[j]);
+      sums0 = _mm256_fmadd_pd(_mm256_loadu_pd(input_signal + i - j),
+                              coefficient, sums0);
+      sums1 = _mm256_fmadd_pd(_mm256_loadu_pd(input_signal + i + 4 - j),
+                              coefficient, sums1);
+      sums2 = _mm256_fmadd_pd(_mm256_loadu_pd(input_signal + i + 8 - j),
+                              coefficient, sums2);
+      sums3 = _mm256_fmadd_pd(_mm256_loadu_pd(input_signal + i + 12 - j),
+                              coefficient, sums3);
+    }
+    power_sums0 = _mm256_add_pd(power_sums0, _mm256_mul_pd(sums0, sums0));
+    power_sums1 = _mm256_add_pd(power_sums1, _mm256_mul_pd(sums1, sums1));
+    power_sums2 = _mm256_add_pd(power_sums2, _mm256_mul_pd(sums2, sums2));
+    power_sums3 = _mm256_add_pd(power_sums3, _mm256_mul_pd(sums3, sums3));
+  }
+
+  for (; i + 3 < length; i += 4) {
+    __m256d sums = _mm256_setzero_pd();
+    for (int j = order; j >= 0; j--) {
+      __m256d samples = _mm256_loadu_pd(input_signal + i - j);
+      __m256d coefficient = _mm256_set1_pd(coeffs[j]);
+      sums = _mm256_fmadd_pd(samples, coefficient, sums);
+    }
+    power_sums0 = _mm256_add_pd(power_sums0, _mm256_mul_pd(sums, sums));
+  }
+
+  double partial_sums[4];
+  _mm256_storeu_pd(partial_sums, power_sums0);
+  pow_sum += partial_sums[0] + partial_sums[1] +
+             partial_sums[2] + partial_sums[3];
+  _mm256_storeu_pd(partial_sums, power_sums1);
+  pow_sum += partial_sums[0] + partial_sums[1] +
+             partial_sums[2] + partial_sums[3];
+  _mm256_storeu_pd(partial_sums, power_sums2);
+  pow_sum += partial_sums[0] + partial_sums[1] +
+             partial_sums[2] + partial_sums[3];
+  _mm256_storeu_pd(partial_sums, power_sums3);
+  pow_sum += partial_sums[0] + partial_sums[1] +
+             partial_sums[2] + partial_sums[3];
+
+  for (; i < length; i++) {
+    double cur_sum = 0;
+    for (int j = order; j >= 0; j--) {
+      if (i - j >= 0) {
+        cur_sum += input_signal[i - j] * coeffs[j];
+      }
+    }
+    pow_sum += cur_sum * cur_sum;
+  }
+
+  *power = pow_sum / length;
+  return 0;
+}
 
 void usage() {
   printf("usage: p_band_scan text|bin|mmap signal_file Fs filter_order num_bands num_threads num_processors\n");
-}
-
-// Average power of a signal: the mean of the squares of its samples.
-double avg_power(double* data, int num) {
-
-  double ss = 0;
-  for (int i = 0; i < num; i++) {
-    ss += data[i] * data[i];
-  }
-
-  return ss / num;
 }
 
 // Largest value in data[0..num-1].
@@ -62,6 +134,17 @@ double max_of(double* data, int num) {
     }
   }
   return m;
+}
+
+// Average power of a signal: the mean of the squares of its samples.
+double avg_power(double* data, int num) {
+
+  double ss = 0;
+  for (int i = 0; i < num; i++) {
+    ss += data[i] * data[i];
+  }
+
+  return ss / num;
 }
 
 // Average of data[0..num-1].
@@ -103,11 +186,11 @@ void* scan_bands_worker(void* arg) {
                        filter_coeffs);
     hamming_window(worker->filter_order, filter_coeffs);
 
-    convolve_and_compute_power(worker->sig->num_samples,
-                               worker->sig->data,
-                               worker->filter_order,
-                               filter_coeffs,
-                               &(worker->band_power[band]));
+    convolve_and_compute_power_vectorized(worker->sig->num_samples,
+                                          worker->sig->data,
+                                          worker->filter_order,
+                                          filter_coeffs,
+                                          &(worker->band_power[band]));
   }
 
   return NULL;
@@ -137,7 +220,6 @@ int scan_bands(signal* sig, int filter_order, int num_bands, int num_threads,
   double start = get_seconds();
   unsigned long long tstart = get_cycle_count();
 
-  // Measure the power in each band
   double band_power[num_bands];
   pthread_t threads[num_threads];
   scan_worker workers[num_threads];
@@ -150,8 +232,8 @@ int scan_bands(signal* sig, int filter_order, int num_bands, int num_threads,
     workers[thread].band_power = band_power;
     workers[thread].first_band = thread * num_bands / num_threads;
     workers[thread].last_band = (thread + 1) * num_bands / num_threads;
-    workers[thread].num_processors = num_processors;
     workers[thread].thread_number = thread;
+    workers[thread].num_processors = num_processors;
 
     pthread_create(&threads[thread], NULL, scan_bands_worker, &workers[thread]);
   }
