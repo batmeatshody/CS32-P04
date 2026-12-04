@@ -31,6 +31,7 @@ typedef struct {
   int filter_order;
   int num_bands;
   double bandwidth;
+  double dc;
   double* band_power;
   int first_band;
   int last_band;
@@ -42,6 +43,8 @@ static int convolve_and_compute_power_vectorized(int length,
                                                   double input_signal[],
                                                   int order,
                                                   double coeffs[],
+                                                  double dc,
+                                                  double coeff_sum,
                                                   double* power) {
   double pow_sum = 0;
   int i = 0;
@@ -50,7 +53,7 @@ static int convolve_and_compute_power_vectorized(int length,
     double cur_sum = 0;
     for (int j = order; j >= 0; j--) {
       if (i - j >= 0) {
-        cur_sum += input_signal[i - j] * coeffs[j];
+        cur_sum += (input_signal[i - j] - dc) * coeffs[j];
       }
     }
     pow_sum += cur_sum * cur_sum;
@@ -60,6 +63,7 @@ static int convolve_and_compute_power_vectorized(int length,
   __m256d power_sums1 = _mm256_setzero_pd();
   __m256d power_sums2 = _mm256_setzero_pd();
   __m256d power_sums3 = _mm256_setzero_pd();
+  __m256d dc_term = _mm256_set1_pd(dc * coeff_sum);
   for (; i + 15 < length; i += 16) {
     __m256d sums0 = _mm256_setzero_pd();
     __m256d sums1 = _mm256_setzero_pd();
@@ -76,6 +80,10 @@ static int convolve_and_compute_power_vectorized(int length,
       sums3 = _mm256_fmadd_pd(_mm256_loadu_pd(input_signal + i + 12 - j),
                               coefficient, sums3);
     }
+    sums0 = _mm256_sub_pd(sums0, dc_term);
+    sums1 = _mm256_sub_pd(sums1, dc_term);
+    sums2 = _mm256_sub_pd(sums2, dc_term);
+    sums3 = _mm256_sub_pd(sums3, dc_term);
     power_sums0 = _mm256_add_pd(power_sums0, _mm256_mul_pd(sums0, sums0));
     power_sums1 = _mm256_add_pd(power_sums1, _mm256_mul_pd(sums1, sums1));
     power_sums2 = _mm256_add_pd(power_sums2, _mm256_mul_pd(sums2, sums2));
@@ -89,6 +97,7 @@ static int convolve_and_compute_power_vectorized(int length,
       __m256d coefficient = _mm256_set1_pd(coeffs[j]);
       sums = _mm256_fmadd_pd(samples, coefficient, sums);
     }
+    sums = _mm256_sub_pd(sums, dc_term);
     power_sums0 = _mm256_add_pd(power_sums0, _mm256_mul_pd(sums, sums));
   }
 
@@ -110,7 +119,7 @@ static int convolve_and_compute_power_vectorized(int length,
     double cur_sum = 0;
     for (int j = order; j >= 0; j--) {
       if (i - j >= 0) {
-        cur_sum += input_signal[i - j] * coeffs[j];
+        cur_sum += (input_signal[i - j] - dc) * coeffs[j];
       }
     }
     pow_sum += cur_sum * cur_sum;
@@ -136,15 +145,17 @@ double max_of(double* data, int num) {
   return m;
 }
 
-// Average power of a signal: the mean of the squares of its samples.
-double avg_power(double* data, int num) {
-
-  double ss = 0;
+void signal_stats(double* data, int num, double* dc, double* power) {
+  double sum = 0;
+  double sum_squares = 0;
   for (int i = 0; i < num; i++) {
-    ss += data[i] * data[i];
+    sum += data[i];
+    sum_squares += data[i] * data[i];
   }
 
-  return ss / num;
+  *dc = sum / num;
+  *power = sum_squares / num - *dc * *dc;
+  printf("Removing DC component of %lf\n", *dc);
 }
 
 // Average of data[0..num-1].
@@ -155,18 +166,6 @@ double avg_of(double* data, int num) {
     s += data[i];
   }
   return s / num;
-}
-
-// Subtract the signal's average from every sample, so it is centered on 0.
-void remove_dc(double* data, int num) {
-
-  double dc = avg_of(data,num);
-
-  printf("Removing DC component of %lf\n",dc);
-
-  for (int i = 0; i < num; i++) {
-    data[i] -= dc;
-  }
 }
 
 void* scan_bands_worker(void* arg) {
@@ -186,10 +185,17 @@ void* scan_bands_worker(void* arg) {
                        filter_coeffs);
     hamming_window(worker->filter_order, filter_coeffs);
 
+    double coeff_sum = 0;
+    for (int i = 0; i <= worker->filter_order; i++) {
+      coeff_sum += filter_coeffs[i];
+    }
+
     convolve_and_compute_power_vectorized(worker->sig->num_samples,
                                           worker->sig->data,
                                           worker->filter_order,
                                           filter_coeffs,
+                                          worker->dc,
+                                          coeff_sum,
                                           &(worker->band_power[band]));
   }
 
@@ -208,9 +214,9 @@ int scan_bands(signal* sig, int filter_order, int num_bands, int num_threads,
   double Fc        = (sig->Fs) / 2;     // highest frequency in the signal
   double bandwidth = Fc / num_bands;    // width of each band (Hz)
 
-  remove_dc(sig->data,sig->num_samples);
-
-  double signal_power = avg_power(sig->data,sig->num_samples);
+  double dc;
+  double signal_power;
+  signal_stats(sig->data, sig->num_samples, &dc, &signal_power);
 
   printf("signal average power:     %lf\n", signal_power);
 
@@ -229,6 +235,7 @@ int scan_bands(signal* sig, int filter_order, int num_bands, int num_threads,
     workers[thread].filter_order = filter_order;
     workers[thread].num_bands = num_bands;
     workers[thread].bandwidth = bandwidth;
+    workers[thread].dc = dc;
     workers[thread].band_power = band_power;
     workers[thread].first_band = thread * num_bands / num_threads;
     workers[thread].last_band = (thread + 1) * num_bands / num_threads;
