@@ -1,0 +1,12 @@
+*.o
+*.a
+band_scan
+p_band_scan
+siggen
+amdemod
+analyze_signal
+bin2wav
+sig-*.bin
+seti-run-output/
+expected*.txt
+mine*.txt
